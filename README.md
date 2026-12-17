@@ -49,15 +49,15 @@ Only the variable names are listed here, never the values.
 | `adzuna-api-ingestion` | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` |
 | `zefix_ingest` | `ZEFIX_USER`, `ZEFIX_PASSWORD` |
 | `adzuna_gold`, `zefix_gold`, `bfs_gold` | `ENDPOINT`, `DB_NAME`, `USERNAME`, `PASSWORD` |
-| all ingest/silver functions | S3 bucket name (TODO: check variable name) |
+| all ingest/silver functions | S3 bucket name (hslu-dwl03-datanchill-prod) |
 
 ## Scheduling
 
 | Function | Trigger | Schedule |
 |----------|---------|----------|
-| `adzuna-api-ingestion` | EventBridge Scheduler | TODO |
-| `zefix_ingest` | TODO | TODO |
-| `bfs-ingest` | TODO | TODO |
+| `adzuna-api-ingestion` | EventBridge Scheduler | Every Monday 6:00 |
+| `zefix_ingest` | EventBridge Scheduler | Every Tue - Sat 6:00 |
+| `bfs-ingest` | EventBridge Scheduler | 2nd of each month |
 
 ## Deployment
 
