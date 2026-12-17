@@ -54,7 +54,7 @@ Entry point of each function: `lambda_function.lambda_handler`.
 | `adzuna-api-ingestion` | Weekly load every Monday 06:00 (Europe/Zurich); continuation runs at 06:20, 06:40, 07:20 and 07:40 finish the download if it is not complete |
 | `zefix_ingest` | Tuesday–Saturday 06:00 UTC (publications of the previous day) |
 | `zefix_gold` | Tuesday–Saturday 07:00 UTC, catch-up run in case an S3 event was missed |
-| `bfs-ingest` | Checks for new quarterly data (TODO: add cron expression) |
+| `bfs-ingest` | Checks for new quarterly data every 2nd of the month |
 
 The silver and gold functions are started by S3 events or directly by the previous function.
 
