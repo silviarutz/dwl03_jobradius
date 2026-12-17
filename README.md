@@ -36,7 +36,7 @@ Amazon RDS – data warehouse  ──►  Tableau dashboard
 | Zefix  | Gold   | `zefix_gold`           | Loads company data into the data warehouse |
 | BFS    | Ingest | `bfs-ingest`           | Fetches BFS vacancy statistics (Offene Stellen nach Grossregion) |
 | BFS    | Gold   | `bfs_gold`             | Loads BFS vacancy data into the data warehouse |
-| DWH    | –      | `data_warehouse_sql`   | Creates / maintains the data warehouse schema |
+| DWH    | –      | `01_create_gold_schema.sql`   | Creates the data warehouse schema |
 
 Entry point for each function: `lambda_function.lambda_handler`, unless noted otherwise.
 
