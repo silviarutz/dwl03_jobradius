@@ -1,0 +1,485 @@
+
+import json
+import os
+import time
+import math
+import hashlib
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+import boto3
+from botocore.exceptions import ClientError
+
+
+# --------------------------------------------------
+# Configuration
+# --------------------------------------------------
+
+RESULTS_PER_PAGE = 50
+MAX_JOBS_PER_RUN = 2000
+MAX_PAGES_CHECKED_PER_RUN = 200
+MAX_RETRIES = 3
+TIME_RESERVE_MS = 15000
+
+BUCKET_NAME = "hslu-dwl03-datanchill-prod"
+S3_PREFIX = "bronze/adzuna/job_postings"
+
+PROGRESS_KEY = (
+    f"{S3_PREFIX}/_control/ch_ingestion_progress_v3.json"
+)
+
+PAGE_HASHES_KEY = (
+    f"{S3_PREFIX}/_control/ch_seen_page_hashes_v3.json"
+)
+
+s3 = boto3.client("s3")
+
+
+# --------------------------------------------------
+# Helper: Generate run ID
+# --------------------------------------------------
+
+def utc_run_id():
+    return datetime.now(timezone.utc).strftime(
+        "%Y%m%d_%H%M%S_%f"
+    )
+
+
+# --------------------------------------------------
+# Helper: Read JSON from S3
+# --------------------------------------------------
+
+def read_json(key, default):
+    try:
+        response = s3.get_object(
+            Bucket=BUCKET_NAME,
+            Key=key
+        )
+
+        return json.loads(
+            response["Body"].read().decode("utf-8")
+        )
+
+    except ClientError as error:
+        if error.response["Error"]["Code"] in (
+            "NoSuchKey", "404"
+        ):
+            return default
+
+        raise
+
+
+# --------------------------------------------------
+# Helper: Write JSON to S3
+# --------------------------------------------------
+
+def write_json(key, data):
+    s3.put_object(
+        Bucket=BUCKET_NAME,
+        Key=key,
+        Body=json.dumps(
+            data,
+            ensure_ascii=False,
+            indent=2
+        ).encode("utf-8"),
+        ContentType="application/json"
+    )
+
+
+# --------------------------------------------------
+# Helper: Fetch jobs from Adzuna API
+# --------------------------------------------------
+
+def fetch_jobs(page):
+
+    params = urllib.parse.urlencode({
+        "app_id": os.environ["ADZUNA_APP_ID"],
+        "app_key": os.environ["ADZUNA_APP_KEY"],
+        "results_per_page": RESULTS_PER_PAGE
+    })
+
+    url = (
+        "https://api.adzuna.com/v1/api/jobs/ch/"
+        f"search/{page}?{params}"
+    )
+
+    request = urllib.request.Request(url)
+
+    for attempt in range(1, MAX_RETRIES + 1):
+
+        try:
+            with urllib.request.urlopen(
+                request,
+                timeout=15
+            ) as response:
+
+                return json.loads(
+                    response.read().decode("utf-8")
+                )
+
+        except urllib.error.HTTPError as error:
+
+            if error.code < 500 and error.code != 429:
+                raise
+
+            if attempt == MAX_RETRIES:
+                raise
+
+        except urllib.error.URLError:
+
+            if attempt == MAX_RETRIES:
+                raise
+
+        time.sleep(2 * attempt)
+
+
+# --------------------------------------------------
+# Helper: Create page fingerprint
+# --------------------------------------------------
+
+def page_fingerprint(jobs):
+
+    job_ids = []
+
+    for job in jobs:
+
+        job_id = job.get("id")
+
+        if job_id is None:
+            raise ValueError(
+                "Job without ID cannot be used for page comparison"
+            )
+
+        job_ids.append(str(job_id))
+
+    job_ids.sort()
+
+    content = json.dumps(
+        job_ids,
+        ensure_ascii=False,
+        separators=(",", ":")
+    )
+
+    return hashlib.sha256(
+        content.encode("utf-8")
+    ).hexdigest()
+
+
+# --------------------------------------------------
+# Helper: Load ingestion progress
+# --------------------------------------------------
+
+def load_progress():
+
+    default = {
+        "mode": "INITIAL_LOAD",
+        "run_id": utc_run_id(),
+        "page": 1,
+        "total_pages_checked": 0,
+        "total_unique_pages": 0,
+        "total_jobs_stored": 0,
+        "status": "RUNNING"
+    }
+
+    return read_json(PROGRESS_KEY, default)
+
+
+# --------------------------------------------------
+# Helper: Save ingestion progress
+# --------------------------------------------------
+
+def save_progress(state):
+
+    state["last_updated"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    write_json(PROGRESS_KEY, state)
+
+
+# --------------------------------------------------
+# Helper: Save raw page to Bronze
+# --------------------------------------------------
+
+def save_page(jobs, api_total, page, run_id, mode):
+
+    key = (
+        f"{S3_PREFIX}/switzerland/"
+        f"mode={mode}/"
+        f"run_id={run_id}/"
+        f"CH/page_{page:05d}.json"
+    )
+
+    payload = {
+        "ingested_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "run_id": run_id,
+        "source": "Adzuna",
+        "country": "Switzerland",
+        "page": page,
+        "mode": mode,
+        "api_total_available": api_total,
+        "results": jobs
+    }
+
+    write_json(key, payload)
+
+    return key
+
+
+# --------------------------------------------------
+# Lambda Handler
+# --------------------------------------------------
+
+def lambda_handler(event, context):
+
+    event = event or {}
+    schedule = event.get("schedule", "daily")
+
+    # STEP 1: Load state
+
+    state = load_progress()
+    mode = state["mode"]
+
+    if mode not in ("INITIAL_LOAD", "WEEKLY_UPDATE"):
+        raise ValueError(f"Unknown mode: {mode}")
+
+    print(f"Current mode: {mode}")
+    print(f"Schedule: {schedule}")
+
+    if mode == "INITIAL_LOAD" and schedule != "daily":
+        return {
+            "statusCode": 200,
+            "body": "Initial load: waiting for daily trigger"
+        }
+
+    if mode == "WEEKLY_UPDATE" and schedule != "weekly":
+        return {
+            "statusCode": 200,
+            "body": "Weekly mode: waiting for weekly trigger"
+        }
+
+    seen_hashes = (
+        set(read_json(PAGE_HASHES_KEY, []))
+        if mode == "INITIAL_LOAD"
+        else set()
+    )
+
+    page = (
+        int(state.get("page", 1))
+        if mode == "INITIAL_LOAD"
+        else 1
+    )
+
+    run_id = (
+        (state.get("run_id") or utc_run_id())
+        if mode == "INITIAL_LOAD"
+        else utc_run_id()
+    )
+
+    pages_processed = 0
+    pages_saved_this_run = 0
+    jobs_saved_this_run = 0
+    duplicate_pages_this_run = 0
+
+    available = state.get("api_total_switzerland")
+    stop_reason = "PAGE_CHECK_LIMIT"
+
+    # STEP 2: Request API pages
+
+    while pages_processed < MAX_PAGES_CHECKED_PER_RUN:
+
+        if jobs_saved_this_run >= MAX_JOBS_PER_RUN:
+            stop_reason = "JOB_LIMIT"
+            break
+
+        if (
+            context
+            and context.get_remaining_time_in_millis()
+            < TIME_RESERVE_MS
+        ):
+            stop_reason = "TIME_LIMIT"
+            break
+
+        print(f"\nQuery: Switzerland - Page {page}")
+
+        try:
+            data = fetch_jobs(page)
+
+        except urllib.error.HTTPError as error:
+
+            state["status"] = "API_ERROR_CHECK_PAGINATION"
+            state["last_error_page"] = page
+            state["last_error_code"] = error.code
+            save_progress(state)
+
+            raise RuntimeError(
+                f"Adzuna rejected page {page} "
+                f"(HTTP {error.code}). "
+                "Check API pagination restrictions; "
+                "initial load was NOT marked complete."
+            ) from error
+
+        jobs = data.get("results", [])
+        available = data.get("count", 0)
+
+        state["api_total_switzerland"] = available
+
+        reported_pages = math.ceil(
+            available / RESULTS_PER_PAGE
+        )
+
+        if not jobs:
+
+            if page > reported_pages:
+                stop_reason = "LAST_PAGE"
+                break
+
+            state["status"] = "CHECK_PAGINATION"
+            save_progress(state)
+
+            raise RuntimeError(
+                f"Empty page {page} before "
+                f"reported last page {reported_pages}"
+            )
+
+        # STEP 3: Compare complete pages
+
+        fingerprint = page_fingerprint(jobs)
+
+        is_duplicate = (
+            mode == "INITIAL_LOAD"
+            and fingerprint in seen_hashes
+        )
+
+        if is_duplicate:
+
+            duplicate_pages_this_run += 1
+
+            print(f"Duplicate page detected: {page}")
+
+        else:
+
+            # STEP 4: Save complete raw page
+
+            if (
+                jobs_saved_this_run + len(jobs)
+                > MAX_JOBS_PER_RUN
+            ):
+                stop_reason = "JOB_LIMIT"
+                break
+
+            key = save_page(
+                jobs=jobs,
+                api_total=available,
+                page=page,
+                run_id=run_id,
+                mode=mode
+            )
+
+            if mode == "INITIAL_LOAD":
+
+                seen_hashes.add(fingerprint)
+
+                write_json(
+                    PAGE_HASHES_KEY,
+                    sorted(seen_hashes)
+                )
+
+            pages_saved_this_run += 1
+            jobs_saved_this_run += len(jobs)
+
+            state["total_unique_pages"] += 1
+            state["total_jobs_stored"] += len(jobs)
+
+            print(f"Saved raw page: {page}")
+            print(f"Jobs on this page: {len(jobs)}")
+            print(
+                f"Total jobs stored in Bronze: "
+                f"{state['total_jobs_stored']}"
+            )
+            print(f"S3 location: {key}")
+
+        # STEP 5: Save progress
+
+        pages_processed += 1
+        state["total_pages_checked"] += 1
+        state["page"] = page + 1
+        state["status"] = "RUNNING"
+
+        save_progress(state)
+
+        # STEP 6: Check pagination completion
+
+        if page >= reported_pages:
+            stop_reason = "LAST_PAGE"
+            break
+
+        if len(jobs) < RESULTS_PER_PAGE:
+            stop_reason = "SHORT_PAGE_CHECK_PAGINATION"
+            break
+
+        if jobs_saved_this_run >= MAX_JOBS_PER_RUN:
+            stop_reason = "JOB_LIMIT"
+            break
+
+        page += 1
+
+    # STEP 7: Determine next mode
+
+    if mode == "INITIAL_LOAD":
+
+        if stop_reason == "LAST_PAGE":
+
+            state["mode"] = "WEEKLY_UPDATE"
+            state["page"] = 1
+            state["run_id"] = utc_run_id()
+            state["status"] = "INITIAL_LOAD_COMPLETED"
+
+            print("Initial load completed")
+            print("Weekly update mode activated")
+
+        elif stop_reason == "SHORT_PAGE_CHECK_PAGINATION":
+
+            state["status"] = "CHECK_PAGINATION"
+
+        else:
+            state["status"] = "RUNNING"
+
+    elif mode == "WEEKLY_UPDATE":
+
+        state["page"] = 1
+        state["run_id"] = utc_run_id()
+
+        if stop_reason == "SHORT_PAGE_CHECK_PAGINATION":
+            state["status"] = "CHECK_PAGINATION"
+        else:
+            state["status"] = "WEEKLY_CYCLE_COMPLETED"
+
+    save_progress(state)
+
+    # STEP 8: Bronze Summary
+
+    summary = {
+        "mode": mode,
+        "stop_reason": stop_reason,
+        "pages_checked_this_run": pages_processed,
+        "pages_saved_this_run": pages_saved_this_run,
+        "duplicate_pages_this_run": duplicate_pages_this_run,
+        "jobs_saved_this_run": jobs_saved_this_run,
+        "total_available_switzerland": available,
+        "total_jobs_stored": state["total_jobs_stored"],
+        "next_mode": state["mode"],
+        "next_page": state["page"]
+    }
+
+    print("\nADZUNA BRONZE INGESTION SUMMARY")
+    print(json.dumps(summary, indent=2))
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps(summary)
+    }
